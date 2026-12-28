@@ -49,12 +49,7 @@ export default function (pi: ExtensionAPI) {
         pi.registerCommand(alias, {
           description: `Alias for /${group.target}`,
           handler: async (_args, commandCtx) => {
-            // Detect the current input source at invocation time rather than
-            // reusing the layout that was active when the extension loaded.
-            const environment = detectEnvironment();
-            const aliasLanguage = environment.keyboardLanguage ?? environment.locale;
-            const message = readyMessage(aliasLanguage);
-
+            // Direct aliases do not show the ready-message, so skip OS detection.
             if (
               await invokeDirectAlias(group, {
                 reload: () => commandCtx.reload(),
@@ -63,6 +58,12 @@ export default function (pi: ExtensionAPI) {
             ) {
               return;
             }
+
+            // Detect the current input source at invocation time rather than
+            // reusing the layout that was active when the extension loaded.
+            const environment = detectEnvironment();
+            const aliasLanguage = environment.keyboardLanguage ?? environment.locale;
+            const message = readyMessage(aliasLanguage);
 
             commandCtx.ui.setEditorText(`/${group.target}`);
             commandCtx.ui.notify(`/${group.target} ${message}`, "info");

@@ -12,7 +12,7 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "node --test test/config.test.ts",
+    "test": "node --test test/*.test.ts",
     "check": "npm test"
   },
   "repository": {
