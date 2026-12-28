@@ -1,4 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type KeyboardLayout = "ko-2set" | "ko-390" | "ko-3-final";
 export type KeyboardLanguage = "ko" | "zh-CN" | "zh-TW";
@@ -14,12 +17,103 @@ type InputDetection = {
   layout?: KeyboardLayout;
 };
 
-function run(command: string, args: string[]): string | undefined {
+const ALLOWED_COMMANDS = new Set([
+  "defaults",
+  "locale",
+  "setxkbmap",
+  "ibus",
+  "fcitx5-remote",
+  "powershell",
+]);
+
+const WELL_KNOWN_COMMANDS: Record<string, readonly string[]> = {
+  defaults: ["/usr/bin/defaults"],
+  locale: ["/usr/bin/locale", "/bin/locale"],
+  setxkbmap: ["/usr/bin/setxkbmap"],
+  ibus: ["/usr/bin/ibus"],
+  "fcitx5-remote": ["/usr/bin/fcitx5-remote"],
+};
+
+function isRegularFile(path: string): boolean {
   try {
-    const result = spawnSync(command, args, {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+}
+
+function windowsPowerShellPath(): string {
+  const systemRoot = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows";
+  return join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
+function trustedPathDirectories(cwd: string): string[] {
+  const raw =
+    process.platform === "win32"
+      ? (process.env.Path ?? process.env.PATH ?? "")
+      : (process.env.PATH ?? "");
+  const directories: string[] = [];
+  for (const entry of raw.split(delimiter)) {
+    // Empty and relative PATH entries resolve against cwd on POSIX and Windows.
+    if (!entry || entry === "." || !isAbsolute(entry)) continue;
+    const resolved = resolve(entry);
+    if (isPathInside(cwd, resolved)) continue;
+    directories.push(resolved);
+  }
+  return directories;
+}
+
+function trustedWorkingDirectory(): string {
+  try {
+    const home = homedir();
+    if (home && isAbsolute(home) && statSync(home).isDirectory()) return home;
+  } catch {
+    // Fall through to a system directory that is not the opened project.
+  }
+  return process.platform === "win32"
+    ? (process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows")
+    : "/";
+}
+
+// Resolve OS helpers to absolute paths outside the project. Bare names are unsafe:
+// Windows libuv searches cwd before PATH, and a project directory on PATH can
+// shadow system tools on every platform.
+export function resolveTrustedCommand(command: string, cwd = process.cwd()): string | undefined {
+  if (!ALLOWED_COMMANDS.has(command)) return undefined;
+
+  const wellKnown =
+    command === "powershell" ? [windowsPowerShellPath()] : [...(WELL_KNOWN_COMMANDS[command] ?? [])];
+  for (const candidate of wellKnown) {
+    if (isAbsolute(candidate) && isRegularFile(candidate) && !isPathInside(cwd, candidate)) {
+      return candidate;
+    }
+  }
+
+  // Keep PowerShell on the System32 binary; do not fall back to a PATH search.
+  if (command === "powershell") return undefined;
+
+  for (const directory of trustedPathDirectories(cwd)) {
+    const candidate = join(directory, command);
+    if (isRegularFile(candidate) && !isPathInside(cwd, candidate)) return candidate;
+  }
+  return undefined;
+}
+
+function run(command: string, args: string[]): string | undefined {
+  const executable = resolveTrustedCommand(command);
+  if (!executable) return undefined;
+  try {
+    const result = spawnSync(executable, args, {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 1500,
+      cwd: trustedWorkingDirectory(),
+      windowsHide: true,
     });
     if (result.status !== 0) return undefined;
     return result.stdout.trim() || undefined;
@@ -151,6 +245,14 @@ function languageFromLayout(layout: KeyboardLayout | undefined): KeyboardLanguag
   return layout?.startsWith("ko-") ? "ko" : undefined;
 }
 
+function systemLocale(): string | undefined {
+  try {
+    return normalizeLocale(Intl.DateTimeFormat().resolvedOptions().locale);
+  } catch {
+    return undefined;
+  }
+}
+
 export function detectEnvironment(): AliasEnvironment {
   const localeOverride = process.env.PI_ALIAS_LOCALE;
   const languageOverride = process.env.PI_ALIAS_KEYBOARD_LANGUAGE as KeyboardLanguage | undefined;
@@ -173,6 +275,7 @@ export function detectEnvironment(): AliasEnvironment {
     normalizeLocale(
       process.env.LC_ALL ?? process.env.LC_MESSAGES ?? process.env.LANG ?? process.env.LANGUAGE,
     ) ??
+    systemLocale() ??
     "en";
 
   const keyboardLayout = layoutOverride ?? input.layout;
