@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type KeyboardLayout = "ko-2set" | "ko-390" | "ko-3-final";
 export type KeyboardLanguage = "ko" | "zh-CN" | "zh-TW";
@@ -34,9 +34,16 @@ const WELL_KNOWN_COMMANDS: Record<string, readonly string[]> = {
   "fcitx5-remote": ["/usr/bin/fcitx5-remote"],
 };
 
-function isRegularFile(path: string): boolean {
+function isTrustedFile(candidate: string, cwd: string, realCwd: string): boolean {
+  if (!isAbsolute(candidate) || isPathInside(cwd, candidate)) return false;
   try {
-    return statSync(path).isFile();
+    // A project directory may itself be aliased, even if the file links out.
+    const file = realpathSync.native(candidate);
+    return (
+      !isPathInside(realCwd, file) &&
+      !isPathInside(realCwd, realpathSync.native(dirname(candidate))) &&
+      statSync(file).isFile()
+    );
   } catch {
     return false;
   }
@@ -86,10 +93,17 @@ function trustedWorkingDirectory(): string {
 export function resolveTrustedCommand(command: string, cwd = process.cwd()): string | undefined {
   if (!ALLOWED_COMMANDS.has(command)) return undefined;
 
+  let realCwd: string;
+  try {
+    realCwd = realpathSync.native(cwd);
+  } catch {
+    return undefined;
+  }
+
   const wellKnown =
     command === "powershell" ? [windowsPowerShellPath()] : [...(WELL_KNOWN_COMMANDS[command] ?? [])];
   for (const candidate of wellKnown) {
-    if (isAbsolute(candidate) && isRegularFile(candidate) && !isPathInside(cwd, candidate)) {
+    if (isTrustedFile(candidate, cwd, realCwd)) {
       return candidate;
     }
   }
@@ -99,7 +113,7 @@ export function resolveTrustedCommand(command: string, cwd = process.cwd()): str
 
   for (const directory of trustedPathDirectories(cwd)) {
     const candidate = join(directory, command);
-    if (isRegularFile(candidate) && !isPathInside(cwd, candidate)) return candidate;
+    if (isTrustedFile(candidate, cwd, realCwd)) return candidate;
   }
   return undefined;
 }
